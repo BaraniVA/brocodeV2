@@ -1,0 +1,72 @@
+{
+    "apps": {
+        "whatsapp": [
+            "what's up",
+            "what's app",
+            "watch sad",
+            "watson",
+            "watsup",
+            "whatsup",
+            "watch up",
+            "wats up",
+            "wants app",
+            "wat",
+            "water",
+            "when walks",
+            "web walks",
+            "walks"
+        ],
+        "notepad": [
+            "not bad",
+            "lord bad",
+            "or bad",
+            "note bad",
+            "no bad",
+            "nott bad"
+        ],
+        "vscode": [
+            "vs code",
+            "visual studio code",
+            "code"
+        ],
+        "explorer": [
+            "file explorer"
+        ],
+        "youtube": [
+            "third you tube",
+            "third youtube",
+            "sir you tube",
+            "sir youtube",
+            "search you tube",
+            "search youtube",
+            "you tube"
+        ]
+    },
+    "verbs": {
+        "open": [
+            "orban",
+            "bullpen",
+            "bull pen",
+            "operating",
+            "been",
+            "open up"
+        ]
+    },
+    "phrases": {
+        "pizza hut": [
+            "pizza had",
+            "pizza hat",
+            "pizza head",
+            "pizza hot",
+            "visa had",
+            "visa hat",
+            "visa head",
+            "visa hot",
+            "use a hot",
+            "use a hat"
+        ],
+        "send the link": [
+            "sin the link"
+        ]
+    }
+}

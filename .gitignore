@@ -1,0 +1,21 @@
+# Environments
+venv/
+env/
+.env
+
+# Python caching
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Vosk models and large files
+vosk_model/
+*.onnx
+*.bin
+
+# IDEs and OS specific
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
