@@ -126,18 +126,17 @@ class VoiceProcessor:
         raw_text_lower = raw_text.lower().strip()
         
         prompt = (
-            "Correct phonetic voice errors to make a clean assistant command.\n"
-            "Output ONLY the corrected command. Do not add labels like 'Input:' or 'Corrected:'.\n\n"
+            "Instructions: Correct any phonetic voice transcription errors in the input to make a clean, readable laptop assistant command. "
+            "Output ONLY the corrected command. Do not add quotes, labels, or extra text.\n\n"
             "Examples:\n"
-            "\"third you tube and play low story my taylor said\" -> \"open youtube and play love story by taylor swift\"\n"
-            "\"open what's up and message pizza had high\" -> \"open whatsapp and message pizza hut hi\"\n"
-            "\"sin the link\" -> \"send the link\"\n\n"
-            f"Input: \"{raw_text}\"\n"
-            "Corrected: "
+            "- 'third you tube' -> 'open youtube'\n"
+            "- 'open what's up and message pizza had high' -> 'open whatsapp and message pizza hut hi'\n"
+            "- 'sin the link' -> 'send the link'\n\n"
+            f"Input transcription: '{raw_text}'"
         )
         
         messages = [
-            {"role": "system", "content": "You are a precise command translator. Reply only with the translation."},
+            {"role": "system", "content": "You are a precise voice command corrector. Reply with the corrected plain text command only. Do not output any labels or examples."},
             {"role": "user", "content": prompt}
         ]
         
@@ -147,11 +146,23 @@ class VoiceProcessor:
                 cleaned = cleaned.replace('"', '').replace("'", "").strip()
                 cleaned_lower = cleaned.lower()
                 
+                # Strip common prefixes that tiny LLMs tend to generate
+                prefixes_to_strip = [
+                    "corrected command:", "corrected:", "the corrected command is", 
+                    "corrected command is", "cleaned command:", "output:"
+                ]
+                for prefix in prefixes_to_strip:
+                    if cleaned_lower.startswith(prefix):
+                        cleaned = cleaned[len(prefix):].strip()
+                        cleaned_lower = cleaned.lower()
+                        break
+                
                 # Validation filter against hallucinations and prompt leaks
                 if (
-                    "input:" in cleaned_lower or
-                    "corrected:" in cleaned_lower or
-                    "examples:" in cleaned_lower or
+                    "input" in cleaned_lower or
+                    "corrected" in cleaned_lower or
+                    "examples" in cleaned_lower or
+                    "transcription" in cleaned_lower or
                     "pizza had high" in cleaned_lower or
                     cleaned_lower == raw_text_lower
                 ):

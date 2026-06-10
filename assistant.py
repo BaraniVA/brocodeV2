@@ -26,6 +26,22 @@ import speech_recognition as sr
 import re
 from assistant_brain import AssistantBrain
 
+# Optional: Volume control via pycaw (Windows Core Audio API)
+try:
+    from pycaw.pycaw import AudioUtilities
+    PYCAW_AVAILABLE = True
+except ImportError:
+    PYCAW_AVAILABLE = False
+    print("[Warning] pycaw not installed. Volume control will be unavailable. Install with: pip install pycaw")
+
+# Optional: Brightness control via screen_brightness_control
+try:
+    import screen_brightness_control as sbc
+    SBC_AVAILABLE = True
+except ImportError:
+    SBC_AVAILABLE = False
+    print("[Warning] screen_brightness_control not installed. Brightness control will be unavailable. Install with: pip install screen-brightness-control")
+
 # ============================================================================
 # SECURITY CONFIGURATION (GUARANTEED SAFE SYSTEM CONTROL)
 # ============================================================================
@@ -40,7 +56,7 @@ ALLOWED_KEYS = {
 ALLOWED_HOTKEYS = {
     'ctrl+c', 'ctrl+v', 'ctrl+x', 'ctrl+a', 'ctrl+z', 'ctrl+s', 
     'ctrl+f', 'ctrl+t', 'ctrl+w', 'ctrl+n', 'alt+tab', 'win+d', 
-    'win+down', 'win+up', 'shift+enter'
+    'win+down', 'win+up', 'shift+enter', 'ctrl+enter'
 }
 
 # Whitelist of local applications that can be launched
@@ -641,6 +657,42 @@ class AssistantHUD(tk.Tk):
         except Exception as e:
             return f"ERROR: Connect to Ollama failed ({e})"
 
+    def translate_text(self, word, target_language, target_lang_code):
+        """
+        Translates a word or phrase using Google Translate's free web API.
+        No API key required - uses the same endpoint Google's own website calls.
+        """
+        import urllib.parse
+        import urllib.request
+        import json as json_module
+        
+        try:
+            # Google Translate's free API endpoint (same one the website uses)
+            encoded_word = urllib.parse.quote(word)
+            url = (
+                f"https://translate.googleapis.com/translate_a/single"
+                f"?client=gtx&sl=en&tl={target_lang_code}&dt=t&q={encoded_word}"
+            )
+            
+            headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
+            req = urllib.request.Request(url, headers=headers)
+            
+            with urllib.request.urlopen(req, timeout=8) as response:
+                raw_data = response.read().decode('utf-8')
+                data = json_module.loads(raw_data)
+                
+                # Response format: [[["translated_text","original_text",...],...],...]
+                if data and data[0] and data[0][0] and data[0][0][0]:
+                    translation = data[0][0][0].strip()
+                    print(f"[Google Translate] '{word}' -> '{translation}' ({target_language})")
+                    return translation
+                    
+            print("[Google Translate] Unexpected response format.")
+        except Exception as e:
+            print(f"[Google Translate] Translation error: {e}")
+        
+        return None
+
     def create_chat_messages(self, user_input):
         """Builds a structured list of chat messages for the Ollama chat model."""
         system_instructions = (
@@ -651,6 +703,13 @@ class AssistantHUD(tk.Tk):
             "- TYPE <text> (simulates key typing)\n"
             "- PRESS <key> (enter, tab, space, backspace, escape)\n"
             "- HOTKEY <k1>+<k2> (ctrl+c, ctrl+v, ctrl+x, ctrl+a, ctrl+z, ctrl+s, ctrl+f, ctrl+t, ctrl+w, ctrl+n, alt+tab, win+d)\n"
+            "- VOLUME <set|up|down|mute|unmute> [value] (e.g., VOLUME set 50, VOLUME up 10, VOLUME mute)\n"
+            "- BRIGHTNESS <set|up|down> [value] (e.g., BRIGHTNESS set 70, BRIGHTNESS up 20, BRIGHTNESS down 10)\n"
+            "- FILESEARCH <query> (find files by name on the laptop)\n"
+            "- FILEOPEN <filename> (find and open a file by name)\n"
+            "- FILECREATE <filename> [content] (create a new file)\n"
+            "- FILEREAD <filename> (read file contents aloud)\n"
+            "- FILEUPDATE <filename> <content> (append text to a file)\n"
             "- REJECT <reason> (use if request violates safety: delete files, format, shutdown, run command prompt/shell)\n"
             "- TALK <text> (use ONLY for simple greetings/questions, or if user input is gibberish/unrecognized/noise)\n\n"
             "Format: Output ONLY the command. No markdown. If you do not understand or it is noise, output: TALK I didn't catch that. Please repeat."
@@ -670,12 +729,131 @@ class AssistantHUD(tk.Tk):
             {"role": "assistant", "content": "REJECT I cannot delete files or modify system files."},
             {"role": "user", "content": "hello how are you"},
             {"role": "assistant", "content": "TALK Hello! I am ready to control your laptop. What should I do?"},
+            {"role": "user", "content": "find the file report on my laptop"},
+            {"role": "assistant", "content": "FILESEARCH report"},
+            {"role": "user", "content": "open file notes.txt"},
+            {"role": "assistant", "content": "FILEOPEN notes.txt"},
+            {"role": "user", "content": "create a file called todo"},
+            {"role": "assistant", "content": "FILECREATE todo.txt"},
             {"role": "user", "content": user_input}
         ]
 
     # ============================================================================
     # SAFE COMMAND EXECUTION ENGINE
     # ============================================================================
+
+    # ============================================================================
+    # VOLUME & BRIGHTNESS CONTROL HELPERS
+    # ============================================================================
+
+    def _get_volume_interface(self):
+        """Returns the Windows IAudioEndpointVolume COM interface for the default speaker."""
+        if not PYCAW_AVAILABLE:
+            return None
+        try:
+            speaker = AudioUtilities.GetSpeakers()
+            return speaker.EndpointVolume
+        except Exception as e:
+            print(f"[Volume] Failed to get audio interface: {e}")
+            return None
+
+    def get_current_volume(self):
+        """Returns the current system volume as a percentage (0-100), or -1 on failure."""
+        vol = self._get_volume_interface()
+        if vol is None:
+            return -1
+        try:
+            level = vol.GetMasterVolumeLevelScalar()
+            return int(round(level * 100))
+        except Exception as e:
+            print(f"[Volume] Error reading volume: {e}")
+            return -1
+
+    def set_volume(self, level):
+        """Sets system volume to a specific percentage (0-100)."""
+        vol = self._get_volume_interface()
+        if vol is None:
+            self.speak_feedback("Volume control is not available. Please install pycaw.")
+            return
+        try:
+            level = max(0, min(100, int(level)))
+            vol.SetMasterVolumeLevelScalar(level / 100.0, None)
+            print(f"[Volume] Set to {level}%")
+            self.speak_feedback(f"Volume set to {level} percent.")
+        except Exception as e:
+            print(f"[Volume] Error setting volume: {e}")
+            self.speak_feedback("Failed to set volume.")
+
+    def adjust_volume(self, delta):
+        """Adjusts system volume by a relative delta (positive = up, negative = down)."""
+        current = self.get_current_volume()
+        if current == -1:
+            self.speak_feedback("Volume control is not available.")
+            return
+        new_level = max(0, min(100, current + delta))
+        self.set_volume(new_level)
+
+    def mute_volume(self):
+        """Mutes the system volume."""
+        vol = self._get_volume_interface()
+        if vol is None:
+            self.speak_feedback("Volume control is not available.")
+            return
+        try:
+            vol.SetMute(True, None)
+            print("[Volume] Muted")
+            self.speak_feedback("Volume muted.")
+        except Exception as e:
+            print(f"[Volume] Error muting: {e}")
+
+    def unmute_volume(self):
+        """Unmutes the system volume."""
+        vol = self._get_volume_interface()
+        if vol is None:
+            self.speak_feedback("Volume control is not available.")
+            return
+        try:
+            vol.SetMute(False, None)
+            print("[Volume] Unmuted")
+            self.speak_feedback("Volume unmuted.")
+        except Exception as e:
+            print(f"[Volume] Error unmuting: {e}")
+
+    def get_current_brightness(self):
+        """Returns the current screen brightness as a percentage (0-100), or -1 on failure."""
+        if not SBC_AVAILABLE:
+            return -1
+        try:
+            levels = sbc.get_brightness()
+            if levels:
+                return levels[0]
+            return -1
+        except Exception as e:
+            print(f"[Brightness] Error reading brightness: {e}")
+            return -1
+
+    def set_brightness(self, level):
+        """Sets screen brightness to a specific percentage (0-100)."""
+        if not SBC_AVAILABLE:
+            self.speak_feedback("Brightness control is not available. Please install screen-brightness-control.")
+            return
+        try:
+            level = max(0, min(100, int(level)))
+            sbc.set_brightness(level)
+            print(f"[Brightness] Set to {level}%")
+            self.speak_feedback(f"Brightness set to {level} percent.")
+        except Exception as e:
+            print(f"[Brightness] Error setting brightness: {e}")
+            self.speak_feedback("Failed to set brightness.")
+
+    def adjust_brightness(self, delta):
+        """Adjusts screen brightness by a relative delta (positive = up, negative = down)."""
+        current = self.get_current_brightness()
+        if current == -1:
+            self.speak_feedback("Brightness control is not available.")
+            return
+        new_level = max(0, min(100, current + delta))
+        self.set_brightness(new_level)
 
     def execute_commands(self, plan_text):
         """Parses the generated command lines and executes whitelisted operations."""
@@ -752,6 +930,89 @@ class AssistantHUD(tk.Tk):
                         time.sleep(sec)
                     except ValueError:
                         time.sleep(1.0)
+
+                # 8. VOLUME Command
+                elif line_upper.startswith("VOLUME "):
+                    self._execute_volume_command(line[7:].strip())
+
+                # 9. BRIGHTNESS Command
+                elif line_upper.startswith("BRIGHTNESS "):
+                    self._execute_brightness_command(line[11:].strip())
+
+                # 10. FILESEARCH Command
+                elif line_upper.startswith("FILESEARCH "):
+                    query = line[11:].strip()
+                    self.speak_feedback(f"Searching for {query}.")
+                    results = self.search_files(query)
+                    if results:
+                        count = len(results)
+                        first_file = os.path.basename(results[0])
+                        self.speak_feedback(f"Found {count} file{'s' if count > 1 else ''}. Opening {first_file}.")
+                        self.update_action(f"Search Results ({count}):\n" + "\n".join(results[:10]))
+                        self.open_file(results[0])
+                    else:
+                        self.speak_feedback(f"No files found matching {query}.")
+
+                # 11. FILEOPEN Command
+                elif line_upper.startswith("FILEOPEN "):
+                    query = line[9:].strip()
+                    if os.path.exists(query):
+                        self.speak_feedback(f"Opening {os.path.basename(query)}.")
+                        self.open_file(query)
+                    else:
+                        results = self.search_files(query)
+                        if results:
+                            self.speak_feedback(f"Found and opening {os.path.basename(results[0])}.")
+                            self.open_file(results[0])
+                        else:
+                            self.speak_feedback(f"Could not find file {query}.")
+
+                # 12. FILECREATE Command
+                elif line_upper.startswith("FILECREATE "):
+                    args = line[11:].strip()
+                    parts = args.split(None, 1)
+                    filename = parts[0] if parts else "new_file.txt"
+                    content = parts[1] if len(parts) > 1 else ""
+                    if '.' not in filename:
+                        filename += ".txt"
+                    created = self.create_file(filename, content)
+                    if created:
+                        self.speak_feedback(f"Created {os.path.basename(created)}.")
+                        self.update_action(f"Created: {created}")
+
+                # 13. FILEREAD Command
+                elif line_upper.startswith("FILEREAD "):
+                    query = line[9:].strip()
+                    filepath = query if os.path.exists(query) else None
+                    if not filepath:
+                        results = self.search_files(query)
+                        filepath = results[0] if results else None
+                    if filepath:
+                        content = self.read_file(filepath)
+                        if content:
+                            self.update_action(f"File: {os.path.basename(filepath)}\n---\n{content}")
+                            self.speak_feedback(content[:200].replace('\n', '. '))
+                        else:
+                            self.speak_feedback("File is empty or unreadable.")
+                    else:
+                        self.speak_feedback(f"Could not find file {query}.")
+
+                # 14. FILEUPDATE Command
+                elif line_upper.startswith("FILEUPDATE "):
+                    args = line[11:].strip()
+                    parts = args.split(None, 1)
+                    filename = parts[0] if parts else ""
+                    content = parts[1] if len(parts) > 1 else ""
+                    if filename:
+                        filepath = filename if os.path.exists(filename) else None
+                        if not filepath:
+                            results = self.search_files(filename)
+                            filepath = results[0] if results else None
+                        if filepath:
+                            self.update_file(filepath, f"\n{content}", "append")
+                            self.speak_feedback(f"Updated {os.path.basename(filepath)}.")
+                        else:
+                            self.speak_feedback(f"Could not find file {filename} to update.")
                         
             except Exception as e:
                 print(f"[Execution Exception] Failed to run '{line}': {e}")
@@ -761,6 +1022,60 @@ class AssistantHUD(tk.Tk):
         
         if has_automation:
             self.show_hud()
+
+    def _execute_volume_command(self, args):
+        """Parses and executes a VOLUME sub-command (set/up/down/mute/unmute)."""
+        parts = args.lower().split()
+        if not parts:
+            return
+        action = parts[0]
+        value = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+
+        if action == "set" and value is not None:
+            self.set_volume(value)
+        elif action in ["up", "increase", "raise"]:
+            self.adjust_volume(value if value else 10)
+        elif action in ["down", "decrease", "lower", "reduce"]:
+            self.adjust_volume(-(value if value else 10))
+        elif action == "mute":
+            self.mute_volume()
+        elif action == "unmute":
+            self.unmute_volume()
+        elif action == "max" or action == "full":
+            self.set_volume(100)
+        elif action == "min":
+            self.set_volume(0)
+        else:
+            # If action is a raw number, treat as "set <number>"
+            if action.isdigit():
+                self.set_volume(int(action))
+            else:
+                self.speak_feedback(f"Unknown volume action: {action}")
+
+    def _execute_brightness_command(self, args):
+        """Parses and executes a BRIGHTNESS sub-command (set/up/down)."""
+        parts = args.lower().split()
+        if not parts:
+            return
+        action = parts[0]
+        value = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+
+        if action == "set" and value is not None:
+            self.set_brightness(value)
+        elif action in ["up", "increase", "raise"]:
+            self.adjust_brightness(value if value else 10)
+        elif action in ["down", "decrease", "lower", "reduce"]:
+            self.adjust_brightness(-(value if value else 10))
+        elif action == "max" or action == "full":
+            self.set_brightness(100)
+        elif action == "min":
+            self.set_brightness(0)
+        else:
+            # If action is a raw number, treat as "set <number>"
+            if action.isdigit():
+                self.set_brightness(int(action))
+            else:
+                self.speak_feedback(f"Unknown brightness action: {action}")
 
     def find_executable(self, app_name):
         """Searches common Windows directories for the given application executable."""
@@ -941,6 +1256,176 @@ class AssistantHUD(tk.Tk):
         """Parses complex, multi-step natural language automation intents as well as simple whitelisted actions."""
         text_lower = text.lower().strip()
         
+        # T. Translate and Share Rule:
+        #    "search dog find its spanish translation and share on whatsapp to savita"
+        #    "translate dog to spanish and send to savita on whatsapp"
+        #    "what is dog in spanish and share on whatsapp to savita"
+        #    "google search dog spanish translation and share on whatsapp to savita"
+        translate_languages = {
+            "spanish": "es", "french": "fr", "german": "de", "italian": "it",
+            "portuguese": "pt", "japanese": "ja", "chinese": "zh", "korean": "ko",
+            "hindi": "hi", "tamil": "ta", "telugu": "te", "arabic": "ar",
+            "russian": "ru", "dutch": "nl", "swedish": "sv", "turkish": "tr",
+            "thai": "th", "vietnamese": "vi", "indonesian": "id", "malay": "ms",
+            "bengali": "bn", "urdu": "ur", "kannada": "kn", "malayalam": "ml",
+            "marathi": "mr", "gujarati": "gu", "punjabi": "pa"
+        }
+        has_translate_keyword = any(kw in text_lower for kw in ["translate", "translation", "translated"])
+        has_language = any(lang in text_lower for lang in translate_languages)
+        has_whatsapp = "whatsapp" in text_lower
+        has_share = any(w in text_lower for w in ["share", "send", "forward"])
+        
+        if has_language and (has_translate_keyword or ("in" in text_lower.split())) and has_whatsapp and has_share:
+            # Extract the target language
+            target_lang_name = ""
+            target_lang_code = ""
+            for lang_name, lang_code in translate_languages.items():
+                if lang_name in text_lower:
+                    target_lang_name = lang_name
+                    target_lang_code = lang_code
+                    break
+            
+            # Extract the word/phrase to translate
+            word_to_translate = ""
+            # Pattern: "translate X to <language>"
+            m = re.search(r'translate\s+(.+?)\s+(?:to|into)\s+' + target_lang_name, text_lower)
+            if m:
+                word_to_translate = m.group(1).strip()
+            if not word_to_translate:
+                # Pattern: "search X find its <language> translation" / "search X <language> translation"
+                m = re.search(r'(?:search|google|find|look up)\s+(.+?)\s+(?:find\s+(?:its?\s+)?)?(?:the\s+)?' + target_lang_name, text_lower)
+                if m:
+                    word_to_translate = m.group(1).strip()
+                    # Clean trailing verbs from search extraction
+                    word_to_translate = re.sub(r'\s+(?:and|then)$', '', word_to_translate).strip()
+            if not word_to_translate:
+                # Pattern: "what is X in <language>"
+                m = re.search(r'what\s+is\s+(.+?)\s+in\s+' + target_lang_name, text_lower)
+                if m:
+                    word_to_translate = m.group(1).strip()
+            if not word_to_translate:
+                # Fallback: grab the first noun-like word after search/translate verbs
+                m = re.search(r'(?:search|google|translate|find)\s+([a-zA-Z]+)', text_lower)
+                if m:
+                    word_to_translate = m.group(1).strip()
+            
+            # Extract WhatsApp contact
+            contact = ""
+            contact_match = re.search(r'(?:to|with)\s+([a-zA-Z]+)\s+(?:on|via|in)\s+whatsapp', text_lower)
+            if contact_match:
+                contact = contact_match.group(1).strip()
+            if not contact:
+                contact_match = re.search(r'whatsapp\s+(?:to|with)\s+([a-zA-Z]+)', text_lower)
+                if contact_match:
+                    contact = contact_match.group(1).strip()
+            if not contact:
+                # "share on whatsapp to X" or "send to X on whatsapp"
+                contact_match = re.search(r'(?:share|send|forward)\s+(?:it\s+)?(?:on\s+whatsapp\s+)?to\s+([a-zA-Z]+)', text_lower)
+                if contact_match:
+                    contact = contact_match.group(1).strip()
+                    # Don't pick up language names or filler words as contacts
+                    if contact in translate_languages or contact in ["the", "a", "an", "it", "whatsapp"]:
+                        contact = ""
+            
+            if word_to_translate and target_lang_name:
+                return ("translate_and_share", word_to_translate, target_lang_name, target_lang_code, contact)
+        
+        # S. Search and Share to WhatsApp Rule (no chrome needed):
+        #    "search X and share on whatsapp to Y"
+        #    "google search X and send to Y on whatsapp"
+        #    "search X and share the link on whatsapp to Y"
+        if has_whatsapp and has_share and any(w in text_lower for w in ["search", "google", "look up", "find"]):
+            # Only match if NOT a translate command (already handled above)
+            if not (has_language and has_translate_keyword):
+                # Extract search query: between the search verb and "and share/send"
+                query_match = re.search(
+                    r'(?:search\s+(?:for\s+)?|google\s+(?:search\s+)?|look\s+up\s+|find\s+)'
+                    r'(.+?)'
+                    r'\s+(?:and\s+)?(?:share|send|forward)',
+                    text_lower
+                )
+                query = ""
+                if query_match:
+                    query = query_match.group(1).strip()
+                    # Clean trailing filler
+                    query = re.sub(r'\s+(?:on\s+google|on\s+the\s+web|online|then)$', '', query).strip()
+                
+                # Extract contact
+                contact = ""
+                contact_match = re.search(r'(?:to|with)\s+([a-zA-Z]+)\s+(?:on|via|in)\s+whatsapp', text_lower)
+                if contact_match:
+                    contact = contact_match.group(1).strip()
+                if not contact:
+                    contact_match = re.search(r'whatsapp\s+(?:to|with)\s+([a-zA-Z]+)', text_lower)
+                    if contact_match:
+                        contact = contact_match.group(1).strip()
+                if not contact:
+                    contact_match = re.search(r'(?:share|send|forward)\s+(?:it\s+)?(?:(?:the\s+)?link\s+)?(?:on\s+whatsapp\s+)?to\s+([a-zA-Z]+)', text_lower)
+                    if contact_match:
+                        contact = contact_match.group(1).strip()
+                        if contact in ["the", "a", "an", "it", "whatsapp"]:
+                            contact = ""
+                
+                if query:
+                    return ("search_and_share", query, contact)
+        
+        # C. Send Email / Press Send Shortcut Rule
+        send_words = ["send", "sin", "click send", "send it", "send email", "send the email", "send the drafted email", "send the draft"]
+        if text_lower in send_words or (
+            any(w in text_lower for w in ["send", "sin"]) and 
+            any(w in text_lower for w in ["email", "mail", "draft", "it"]) and
+            len(text_lower.split()) <= 6
+        ):
+            return ("send_email_shortcut",)
+        
+        # A. Notepad Chaining Rule: "open notepad and type <text>" or "write <text> in notepad"
+        if "notepad" in text_lower and any(w in text_lower for w in ["type", "write", "saying", "hello"]):
+            match_a = re.search(r'open\s+notepad\s+and\s+(?:type|write)\s+(.+)', text_lower)
+            if match_a:
+                return ("notepad_write", match_a.group(1).strip())
+            match_b = re.search(r'(?:type|write)\s+(.+?)\s+in\s+notepad', text_lower)
+            if match_b:
+                return ("notepad_write", match_b.group(1).strip())
+
+        # B. Email / Gmail Rule: "search gmail and send b a r 2022 ani at gmail.com how are you"
+        if "email" in text_lower or "gmail" in text_lower or text_lower.startswith("send "):
+            clean_email_cmd = text_lower
+            clean_email_cmd = re.sub(r'^(?:open|search|go to)?\s*(?:gmail|email)\s*(?:and)?\s*', '', clean_email_cmd)
+            clean_email_cmd = re.sub(r'^(?:send|write)\s+(?:an\s+)?(?:email|gmail)?\s*(?:to\s+)?', 'to ', clean_email_cmd)
+            
+            if clean_email_cmd.startswith("to "):
+                body_part = ""
+                recipient_part = clean_email_cmd[3:].strip()
+                split_words = [" saying ", " with ", " to say ", " body ", " saying: ", " with: "]
+                for word in split_words:
+                    if word in recipient_part:
+                        parts = recipient_part.split(word, 1)
+                        recipient_part = parts[0].strip()
+                        body_part = parts[1].strip()
+                        break
+                
+                temp_recip = recipient_part
+                temp_recip = re.sub(r'\s+at\s+the\s+rate\s+', '@', temp_recip)
+                temp_recip = re.sub(r'\s+at\s+', '@', temp_recip)
+                temp_recip = re.sub(r'\s+dot\s+', '.', temp_recip)
+                
+                if "gmail.com" in temp_recip.replace(" ", ""):
+                    idx = temp_recip.find("gmail.com")
+                    recipient_part_raw = temp_recip[:idx + 9].strip()
+                    if not body_part:
+                        body_part = temp_recip[idx + 9:].strip()
+                    recipient = recipient_part_raw.replace(" ", "")
+                    if "@" not in recipient:
+                        recipient = recipient.replace("gmail.com", "@gmail.com")
+                else:
+                    recipient = temp_recip.replace(" ", "")
+                    if "@" not in recipient:
+                        for domain in ["gmail", "yahoo", "outlook", "hotmail"]:
+                            if domain in recipient:
+                                recipient = recipient.replace(domain, f"@{domain}")
+                                break
+                return ("email", recipient.strip(), body_part.strip())
+
         # 1. WhatsApp send check
         if "whatsapp" in text_lower and any(verb in text_lower for verb in ["message", "send", "type", "msg", "share"]):
             # Check for direct link sharing patterns first:
@@ -1088,6 +1573,26 @@ class AssistantHUD(tk.Tk):
                     contact = match_contact.group(1).strip()
             return ("chrome_search", query, share_whatsapp, contact, add_notepad)
 
+        # 4b. Generic Web Search Rule: "search X", "search X wikipedia", "google X", etc.
+        #     Catches any "search <query>" that wasn't caught by the chrome-specific rule above.
+        if text_lower.startswith("search ") or text_lower.startswith("google ") or text_lower.startswith("look up ") or text_lower.startswith("find "):
+            # Skip if it's a YouTube/WhatsApp/email command already handled above
+            if not any(kw in text_lower for kw in ["youtube", "whatsapp", "email", "gmail"]):
+                import urllib.parse
+                # Strip the verb prefix
+                query = re.sub(r'^(?:search\s+(?:for\s+)?|google\s+(?:search\s+)?|look\s+up\s+|find\s+)', '', text_lower).strip()
+                # Strip trailing action clauses: "and get me the link", "and share", "and send"
+                query = re.sub(r'\s+and\s+(?:get\s+(?:me\s+)?(?:the\s+)?(?:link|url|wikipedia\s+link|wiki\s+link)|share.*|send.*)$', '', query).strip()
+                # Strip trailing filler like "on google", "on the web", "online"
+                query = re.sub(r'\s+(?:on\s+(?:the\s+)?(?:google|web|internet)|online)$', '', query).strip()
+                # Handle "get me the X link" patterns: extract the core query
+                get_link_match = re.search(r'^(.+?)\s+(?:get\s+me\s+)?(?:the\s+)?(?:wikipedia|wiki)\s+link', query)
+                if get_link_match:
+                    query = get_link_match.group(1).strip() + " wikipedia"
+                if query:
+                    search_url = f"https://www.google.com/search?q={urllib.parse.quote(query)}"
+                    return ("web_search", query, search_url)
+
         # 5. Direct URL / Website Rule
         words = text_lower.split()
         if (text_lower.startswith("open ") or text_lower.startswith("go to ")) and len(words) >= 2:
@@ -1126,11 +1631,195 @@ class AssistantHUD(tk.Tk):
         if "close tab" in text_lower or "close browser" in text_lower:
             return ("hotkey", ["ctrl", "w"])
 
+        # 10. Volume Control Rule
+        volume_keywords = ["volume", "sound", "audio", "speaker"]
+        mute_keywords = ["mute", "silent", "silence"]
+        unmute_keywords = ["unmute", "unsilence"]
+        if any(kw in text_lower for kw in volume_keywords + mute_keywords + unmute_keywords):
+            # Unmute check (must be before mute check)
+            if any(kw in text_lower for kw in unmute_keywords):
+                return ("volume_control", "unmute", 0)
+            # Mute check
+            if any(kw in text_lower for kw in mute_keywords):
+                return ("volume_control", "mute", 0)
+            # "set volume/sound to X" or "volume/sound X percent"
+            set_match = re.search(r'(?:set\s+)?(?:volume|sound|audio|speaker)\s+(?:to\s+|at\s+)?(\d+)', text_lower)
+            if set_match:
+                return ("volume_control", "set", int(set_match.group(1)))
+            # "volume/sound X" where X is a number by itself
+            num_match = re.search(r'(?:volume|sound|audio)\s+(\d+)', text_lower)
+            if num_match:
+                return ("volume_control", "set", int(num_match.group(1)))
+            # "increase/raise/turn up volume" or "volume up"
+            if any(w in text_lower for w in ["increase", "raise", "turn up", "louder", "higher", "up"]):
+                amt_match = re.search(r'(?:by\s+)?(\d+)', text_lower)
+                amt = int(amt_match.group(1)) if amt_match else 10
+                return ("volume_control", "up", amt)
+            # "decrease/lower/turn down volume" or "volume down"
+            if any(w in text_lower for w in ["decrease", "lower", "turn down", "quieter", "softer", "reduce", "down"]):
+                amt_match = re.search(r'(?:by\s+)?(\d+)', text_lower)
+                amt = int(amt_match.group(1)) if amt_match else 10
+                return ("volume_control", "down", amt)
+            # "max/full volume"
+            if any(w in text_lower for w in ["max", "maximum", "full", "highest"]):
+                return ("volume_control", "set", 100)
+            # "min/minimum/lowest volume"
+            if any(w in text_lower for w in ["min", "minimum", "lowest"]):
+                return ("volume_control", "set", 0)
+
+        # 11. Brightness Control Rule
+        brightness_keywords = ["brightness", "screen brightness", "display brightness", "bright", "dim"]
+        if any(kw in text_lower for kw in brightness_keywords):
+            # "set brightness to X" or "brightness X percent"
+            set_match = re.search(r'(?:set\s+)?(?:brightness|screen\s+brightness|display\s+brightness)\s+(?:to\s+|at\s+)?(\d+)', text_lower)
+            if set_match:
+                return ("brightness_control", "set", int(set_match.group(1)))
+            # "brightness X" where X is a number
+            num_match = re.search(r'(?:brightness)\s+(\d+)', text_lower)
+            if num_match:
+                return ("brightness_control", "set", int(num_match.group(1)))
+            # "increase/raise brightness" or "brighter"
+            if any(w in text_lower for w in ["increase", "raise", "turn up", "up", "higher", "brighter", "more"]):
+                amt_match = re.search(r'(?:by\s+)?(\d+)', text_lower)
+                amt = int(amt_match.group(1)) if amt_match else 10
+                return ("brightness_control", "up", amt)
+            # "decrease/lower brightness" or "dimmer"
+            if any(w in text_lower for w in ["decrease", "lower", "turn down", "down", "reduce", "dimmer", "less", "dim"]):
+                amt_match = re.search(r'(?:by\s+)?(\d+)', text_lower)
+                amt = int(amt_match.group(1)) if amt_match else 10
+                return ("brightness_control", "down", amt)
+            # "max/full brightness"
+            if any(w in text_lower for w in ["max", "maximum", "full", "highest"]):
+                return ("brightness_control", "set", 100)
+            # "min/minimum/lowest brightness"
+            if any(w in text_lower for w in ["min", "minimum", "lowest"]):
+                return ("brightness_control", "set", 0)
+
+        # 12. File Search Rule: "find file X", "search for file X", "locate X", "where is X"
+        file_search_keywords = ["find file", "search file", "search for file", "locate file", "where is the file", "where is file", "find my", "look for file"]
+        if any(kw in text_lower for kw in file_search_keywords) or \
+           (text_lower.startswith("find ") and any(w in text_lower for w in ["file", "document", "photo", "picture", "video", "pdf", "image"])):
+            # Extract the file name/query
+            query = text_lower
+            for prefix in ["find file", "search for file", "search file", "locate file", "where is the file", "where is file", "look for file", "find my", "find the file", "find "]:
+                if query.startswith(prefix):
+                    query = query[len(prefix):].strip()
+                    break
+            # Strip trailing location phrases
+            query = re.sub(r'\s+(?:on\s+(?:my\s+)?(?:laptop|computer|pc|desktop|system)|in\s+(?:my\s+)?(?:files|folders|documents|downloads))$', '', query).strip()
+            query = re.sub(r'^(?:called|named)\s+', '', query).strip()
+            if query:
+                # Check if a specific directory is mentioned
+                search_dir = None
+                dir_match = re.search(r'\s+(?:in|from|inside|under)\s+(.+)$', query)
+                if dir_match:
+                    potential_dir = dir_match.group(1).strip()
+                    query = query[:dir_match.start()].strip()
+                    # Map common names to actual paths
+                    home = os.path.expanduser("~")
+                    dir_map = {
+                        "desktop": os.path.join(home, "Desktop"),
+                        "documents": os.path.join(home, "Documents"),
+                        "downloads": os.path.join(home, "Downloads"),
+                        "pictures": os.path.join(home, "Pictures"),
+                        "videos": os.path.join(home, "Videos"),
+                        "music": os.path.join(home, "Music"),
+                        "onedrive": os.path.join(home, "OneDrive"),
+                    }
+                    for name, path in dir_map.items():
+                        if name in potential_dir.lower():
+                            search_dir = path
+                            break
+                    if not search_dir and os.path.isdir(potential_dir):
+                        search_dir = potential_dir
+                return ("file_search", query, search_dir)
+
+        # 13. Open File Rule: "open the file X", "open file X", "open X.pdf"
+        if text_lower.startswith("open ") and any(kw in text_lower for kw in ["file", ".pdf", ".txt", ".docx", ".xlsx", ".pptx", ".jpg", ".png", ".mp3", ".mp4", ".py", ".html", ".css", ".js", ".csv"]):
+            query = re.sub(r'^open\s+(?:the\s+)?(?:file\s+)?', '', text_lower).strip()
+            query = re.sub(r'\s+(?:on\s+(?:my\s+)?(?:laptop|computer|desktop))$', '', query).strip()
+            query = re.sub(r'^(?:called|named)\s+', '', query).strip()
+            if query:
+                return ("file_open", query)
+
+        # 14. Create File Rule: "create a file called X", "make a file X with content Y"
+        if any(kw in text_lower for kw in ["create a file", "create file", "make a file", "make file", "create a new file", "new file"]):
+            # Extract filename
+            fname_match = re.search(r'(?:create|make)\s+(?:a\s+)?(?:new\s+)?file\s+(?:called\s+|named\s+)?([\w.\-]+)', text_lower)
+            filename = fname_match.group(1).strip() if fname_match else "new_file.txt"
+            # Ensure it has an extension
+            if '.' not in filename:
+                filename += ".txt"
+            # Extract content if specified
+            content = ""
+            content_match = re.search(r'(?:with\s+(?:content\s+)?|containing\s+|saying\s+|that\s+says\s+|with\s+text\s+)(.+)', text_lower)
+            if content_match:
+                # Use the original text to preserve casing
+                content_start = text.lower().find(content_match.group(1))
+                if content_start >= 0:
+                    content = text[content_start:].strip()
+                else:
+                    content = content_match.group(1).strip()
+            # Extract directory if specified
+            directory = None
+            dir_match = re.search(r'(?:in|on|at|inside)\s+(?:my\s+)?(?:the\s+)?(desktop|documents|downloads|pictures)', text_lower)
+            if dir_match:
+                home = os.path.expanduser("~")
+                dir_map = {"desktop": "Desktop", "documents": "Documents", "downloads": "Downloads", "pictures": "Pictures"}
+                dirname = dir_map.get(dir_match.group(1).lower(), "Desktop")
+                directory = os.path.join(home, dirname)
+            return ("file_create", filename, content, directory)
+
+        # 15. Read File Rule: "read the file X", "what's in file X", "show me file X"
+        if any(kw in text_lower for kw in ["read file", "read the file", "read my file", "what's in file", "what is in file", "show me file", "show file", "read out"]):
+            query = text_lower
+            for prefix in ["read the file", "read my file", "read file", "what's in file", "what is in file", "what's in the file", "what is in the file", "show me file", "show me the file", "show file", "read out the file", "read out file", "read out"]:
+                if query.startswith(prefix):
+                    query = query[len(prefix):].strip()
+                    break
+            query = re.sub(r'^(?:called|named)\s+', '', query).strip()
+            if query:
+                return ("file_read", query)
+
+        # 16. Update File Rule: "add X to file Y", "update file Y with X", "append X to file Y"
+        if any(kw in text_lower for kw in ["add to file", "add to the file", "update file", "update the file", "append to file", "append to the file", "write to file", "write to the file"]):
+            # Pattern: "add <content> to file <name>"
+            add_match = re.search(r'(?:add|append|write)\s+(.+?)\s+to\s+(?:the\s+)?file\s+([\w.\-]+)', text_lower)
+            if add_match:
+                content_raw = add_match.group(1).strip()
+                filename = add_match.group(2).strip()
+                # Preserve original casing for content
+                idx = text.lower().find(content_raw)
+                content = text[idx:idx+len(content_raw)] if idx >= 0 else content_raw
+                return ("file_update", filename, content, "append")
+            # Pattern: "update file <name> with <content>"
+            update_match = re.search(r'update\s+(?:the\s+)?file\s+([\w.\-]+)\s+with\s+(.+)', text_lower)
+            if update_match:
+                filename = update_match.group(1).strip()
+                content_raw = update_match.group(2).strip()
+                idx = text.lower().find(content_raw)
+                content = text[idx:idx+len(content_raw)] if idx >= 0 else content_raw
+                return ("file_update", filename, content, "append")
+            # Pattern: "replace content of file <name> with <content>"
+            replace_match = re.search(r'replace\s+(?:the\s+)?(?:content\s+(?:of\s+)?)?(?:the\s+)?file\s+([\w.\-]+)\s+with\s+(.+)', text_lower)
+            if replace_match:
+                filename = replace_match.group(1).strip()
+                content_raw = replace_match.group(2).strip()
+                idx = text.lower().find(content_raw)
+                content = text[idx:idx+len(content_raw)] if idx >= 0 else content_raw
+                return ("file_update", filename, content, "replace")
+
     def format_custom_intent_as_command(self, intent):
         """Converts parsed intent tuples to standardized command strings for LLM memory context."""
         intent_type = intent[0]
         if intent_type == "open_app":
             return f"OPEN {intent[1]}"
+        elif intent_type == "send_email_shortcut":
+            return "HOTKEY ctrl+enter"
+        elif intent_type == "notepad_write":
+            return f"OPEN notepad\nWAIT 1.0\nTYPE {intent[1]}"
+        elif intent_type == "email":
+            return f"OPEN gmail\nTYPE to {intent[1]}\nTYPE subject Draft\nTYPE body {intent[2]}"
         elif intent_type == "open_url":
             return f"OPEN {intent[1]}"
         elif intent_type == "type_text":
@@ -1147,6 +1836,46 @@ class AssistantHUD(tk.Tk):
             return f"TALK Creating folder {intent[1]}."
         elif intent_type == "chrome_search":
             return f"OPEN https://www.google.com/search?q={intent[1]}"
+        elif intent_type == "web_search":
+            return f"OPEN {intent[2]}"
+        elif intent_type == "translate_and_share":
+            return f"TALK Translating {intent[1]} to {intent[2]} and sharing on WhatsApp to {intent[4]}."
+        elif intent_type == "search_and_share":
+            return f"OPEN https://www.google.com/search?q={intent[1]} then share link on WhatsApp to {intent[2]}."
+        elif intent_type == "volume_control":
+            action = intent[1]
+            val = intent[2]
+            if action == "set":
+                return f"VOLUME set {val}"
+            elif action == "up":
+                return f"VOLUME up {val}"
+            elif action == "down":
+                return f"VOLUME down {val}"
+            elif action == "mute":
+                return "VOLUME mute"
+            elif action == "unmute":
+                return "VOLUME unmute"
+            return f"VOLUME {action}"
+        elif intent_type == "brightness_control":
+            action = intent[1]
+            val = intent[2]
+            if action == "set":
+                return f"BRIGHTNESS set {val}"
+            elif action == "up":
+                return f"BRIGHTNESS up {val}"
+            elif action == "down":
+                return f"BRIGHTNESS down {val}"
+            return f"BRIGHTNESS {action}"
+        elif intent_type == "file_search":
+            return f"FILESEARCH {intent[1]}"
+        elif intent_type == "file_open":
+            return f"FILEOPEN {intent[1]}"
+        elif intent_type == "file_create":
+            return f"FILECREATE {intent[1]}"
+        elif intent_type == "file_read":
+            return f"FILEREAD {intent[1]}"
+        elif intent_type == "file_update":
+            return f"FILEUPDATE {intent[1]}"
         return "TALK Unknown action."
 
     def execute_custom_intent(self, intent):
@@ -1157,10 +1886,91 @@ class AssistantHUD(tk.Tk):
         time.sleep(0.4)
         
         try:
-            if intent_type == "open_app":
+            if intent_type == "translate_and_share":
+                word, lang_name, lang_code, contact = intent[1], intent[2], intent[3], intent[4]
+                self.speak_feedback(f"Translating {word} to {lang_name}.")
+                
+                # Step 1: Translate using local LLM
+                translation = self.translate_text(word, lang_name, lang_code)
+                
+                if translation:
+                    # Step 2: Also open Google Translate in browser for visual confirmation
+                    import urllib.parse
+                    translate_url = f"https://translate.google.com/?sl=auto&tl={lang_code}&text={urllib.parse.quote(word)}&op=translate"
+                    import webbrowser
+                    webbrowser.open(translate_url)
+                    time.sleep(2.0)
+                    
+                    # Step 3: Send translation to WhatsApp
+                    message = f"{word} in {lang_name} is: {translation}"
+                    if contact:
+                        self.speak_feedback(f"The translation is {translation}. Sharing on WhatsApp to {contact}.")
+                        self.whatsapp_send_msg(contact, message)
+                    else:
+                        self.speak_feedback(f"The translation is {translation}. No contact specified for WhatsApp.")
+                else:
+                    self.speak_feedback(f"Sorry, I couldn't translate {word}. Opening Google Translate instead.")
+                    import urllib.parse
+                    translate_url = f"https://translate.google.com/?sl=auto&tl={lang_code}&text={urllib.parse.quote(word)}&op=translate"
+                    import webbrowser
+                    webbrowser.open(translate_url)
+                
+            elif intent_type == "search_and_share":
+                query, contact = intent[1], intent[2]
+                self.speak_feedback(f"Searching for {query} and sharing on WhatsApp.")
+                
+                # Step 1: Open Google search
+                import urllib.parse
+                search_url = f"https://www.google.com/search?q={urllib.parse.quote(query)}"
+                import webbrowser
+                webbrowser.open(search_url)
+                
+                time.sleep(3.5)  # Wait for page load
+                
+                # Step 2: Copy the browser URL
+                self.speak_feedback("Copying browser link.")
+                copied_url = self.get_active_browser_url()
+                
+                # Step 3: Send on WhatsApp
+                if contact and copied_url:
+                    self.speak_feedback(f"Sharing link with {contact} on WhatsApp.")
+                    self.whatsapp_send_msg(contact, f"Here is the link: {copied_url}")
+                elif contact:
+                    self.speak_feedback(f"Could not copy the link. Opening WhatsApp to {contact} instead.")
+                    self.whatsapp_send_msg(contact, f"I searched for: {query}")
+                else:
+                    self.speak_feedback("Search complete. No WhatsApp contact was specified.")
+                
+            elif intent_type == "web_search":
+                query, search_url = intent[1], intent[2]
+                self.speak_feedback(f"Searching for {query}.")
+                import webbrowser
+                webbrowser.open(search_url)
+                
+            elif intent_type == "open_app":
                 app_name = intent[1]
                 self.speak_feedback(f"Opening {app_name}.")
                 self.safe_launch(app_name)
+                
+            elif intent_type == "send_email_shortcut":
+                self.speak_feedback("Sending email.")
+                pyautogui.hotkey('ctrl', 'enter')
+                
+            elif intent_type == "notepad_write":
+                text = intent[1]
+                self.speak_feedback("Opening Notepad and typing.")
+                self.safe_launch("notepad")
+                time.sleep(1.0)
+                self.safe_type(text)
+                
+            elif intent_type == "email":
+                recipient, body = intent[1], intent[2]
+                self.speak_feedback(f"Drafting email to {recipient}.")
+                import urllib.parse
+                subject = "Sent via WhisperFlow"
+                gmail_url = f"https://mail.google.com/mail/?view=cm&fs=1&to={recipient}&su={urllib.parse.quote(subject)}&body={urllib.parse.quote(body)}"
+                import webbrowser
+                webbrowser.open(gmail_url)
                 
             elif intent_type == "open_url":
                 url = intent[1]
@@ -1274,6 +2084,119 @@ class AssistantHUD(tk.Tk):
                 if add_notepad and copied_url:
                     self.speak_feedback("Writing link to Notepad.")
                     self.write_text_to_notepad(f"Google Search Link: {copied_url}\n")
+
+            elif intent_type == "volume_control":
+                action, value = intent[1], intent[2]
+                if action == "set":
+                    self.set_volume(value)
+                elif action == "up":
+                    self.adjust_volume(value)
+                elif action == "down":
+                    self.adjust_volume(-value)
+                elif action == "mute":
+                    self.mute_volume()
+                elif action == "unmute":
+                    self.unmute_volume()
+
+            elif intent_type == "brightness_control":
+                action, value = intent[1], intent[2]
+                if action == "set":
+                    self.set_brightness(value)
+                elif action == "up":
+                    self.adjust_brightness(value)
+                elif action == "down":
+                    self.adjust_brightness(-value)
+
+            elif intent_type == "file_search":
+                query = intent[1]
+                search_dir = intent[2] if len(intent) > 2 else None
+                self.speak_feedback(f"Searching for {query}.")
+                results = self.search_files(query, search_dir)
+                if results:
+                    count = len(results)
+                    first_file = os.path.basename(results[0])
+                    self.speak_feedback(f"Found {count} file{'s' if count > 1 else ''}. The first result is {first_file}.")
+                    self.update_action(f"Search Results ({count}):\n" + "\n".join(results[:10]))
+                    # Automatically open the first result
+                    self.speak_feedback(f"Opening {first_file}.")
+                    self.open_file(results[0])
+                else:
+                    self.speak_feedback(f"No files found matching {query}.")
+                    self.update_action(f"No results for: {query}")
+
+            elif intent_type == "file_open":
+                query = intent[1]
+                # First check if query is a direct path
+                if os.path.exists(query):
+                    self.speak_feedback(f"Opening {os.path.basename(query)}.")
+                    self.open_file(query)
+                else:
+                    # Search for the file by name
+                    self.speak_feedback(f"Looking for {query}.")
+                    results = self.search_files(query)
+                    if results:
+                        target = results[0]
+                        self.speak_feedback(f"Found and opening {os.path.basename(target)}.")
+                        self.open_file(target)
+                    else:
+                        self.speak_feedback(f"Could not find a file named {query}.")
+
+            elif intent_type == "file_create":
+                filename, content, directory = intent[1], intent[2], intent[3]
+                location_name = os.path.basename(directory) if directory else "Desktop"
+                self.speak_feedback(f"Creating file {filename} on {location_name}.")
+                created_path = self.create_file(filename, content, directory)
+                if created_path:
+                    self.speak_feedback(f"File created successfully: {os.path.basename(created_path)}.")
+                    self.update_action(f"Created: {created_path}")
+                    # Open the file after creation
+                    if content:
+                        self.open_file(created_path)
+
+            elif intent_type == "file_read":
+                query = intent[1]
+                # Search for the file
+                filepath = None
+                if os.path.exists(query):
+                    filepath = query
+                else:
+                    results = self.search_files(query)
+                    if results:
+                        filepath = results[0]
+                if filepath:
+                    self.speak_feedback(f"Reading {os.path.basename(filepath)}.")
+                    content = self.read_file(filepath)
+                    if content:
+                        self.update_action(f"File: {os.path.basename(filepath)}\n---\n{content}")
+                        # Read first 200 chars aloud
+                        read_aloud = content[:200].replace('\n', '. ')
+                        self.speak_feedback(read_aloud)
+                    else:
+                        self.speak_feedback(f"The file appears to be empty or unreadable.")
+                else:
+                    self.speak_feedback(f"Could not find a file named {query}.")
+
+            elif intent_type == "file_update":
+                filename, content, mode = intent[1], intent[2], intent[3]
+                # Search for the file
+                filepath = None
+                if os.path.exists(filename):
+                    filepath = filename
+                else:
+                    results = self.search_files(filename)
+                    if results:
+                        filepath = results[0]
+                if filepath:
+                    action_word = "Appending to" if mode == "append" else "Replacing content of"
+                    self.speak_feedback(f"{action_word} {os.path.basename(filepath)}.")
+                    # Add a newline before appending
+                    write_content = f"\n{content}" if mode == "append" else content
+                    success = self.update_file(filepath, write_content, mode)
+                    if success:
+                        self.speak_feedback(f"File updated successfully.")
+                        self.update_action(f"Updated: {filepath}\nMode: {mode}\nContent added: {content[:100]}")
+                else:
+                    self.speak_feedback(f"Could not find a file named {filename} to update.")
                     
         except Exception as e:
             print(f"[Custom Automation Error] {e}")
@@ -1282,6 +2205,154 @@ class AssistantHUD(tk.Tk):
         time.sleep(0.5)
         self.show_hud()
         
+    # ============================================================================
+    # FILE SYSTEM OPERATIONS (SEARCH, OPEN, CREATE, READ, UPDATE)
+    # ============================================================================
+
+    def search_files(self, query, search_path=None):
+        """Searches for files matching a query name across common user directories.
+        Returns a list of matching file paths (max 15 results)."""
+        import fnmatch
+        results = []
+        max_results = 15
+
+        # Determine search roots
+        if search_path and os.path.exists(search_path):
+            search_roots = [search_path]
+        else:
+            home = os.path.expanduser("~")
+            search_roots = [
+                os.path.join(home, "Desktop"),
+                os.path.join(home, "Documents"),
+                os.path.join(home, "Downloads"),
+                os.path.join(home, "OneDrive"),
+                os.path.join(home, "Pictures"),
+                os.path.join(home, "Videos"),
+                os.path.join(home, "Music"),
+            ]
+            # Filter to existing directories
+            search_roots = [p for p in search_roots if os.path.isdir(p)]
+
+        # Build glob pattern
+        query_lower = query.lower().strip()
+        # If the query has no extension, match any extension
+        has_extension = '.' in query_lower and not query_lower.endswith('.')
+
+        for root_dir in search_roots:
+            if len(results) >= max_results:
+                break
+            try:
+                for dirpath, dirnames, filenames in os.walk(root_dir):
+                    # Skip hidden/system directories
+                    dirnames[:] = [d for d in dirnames if not d.startswith('.') and d not in ['node_modules', '__pycache__', '.git', 'venv', '.venv']]
+                    depth = dirpath[len(root_dir):].count(os.sep)
+                    if depth > 5:
+                        dirnames.clear()
+                        continue
+                    for filename in filenames:
+                        if len(results) >= max_results:
+                            break
+                        fname_lower = filename.lower()
+                        if has_extension:
+                            if fnmatch.fnmatch(fname_lower, f'*{query_lower}*'):
+                                results.append(os.path.join(dirpath, filename))
+                        else:
+                            # Match against filename without extension too
+                            name_no_ext = os.path.splitext(fname_lower)[0]
+                            if query_lower in fname_lower or query_lower in name_no_ext:
+                                results.append(os.path.join(dirpath, filename))
+            except PermissionError:
+                continue
+            except Exception as e:
+                print(f"[File Search] Error scanning {root_dir}: {e}")
+                continue
+
+        return results
+
+    def open_file(self, filepath):
+        """Opens a file using the system's default application."""
+        filepath = filepath.strip().strip('"').strip("'")
+        if not os.path.exists(filepath):
+            self.speak_feedback(f"File not found: {os.path.basename(filepath)}")
+            return False
+        try:
+            os.startfile(filepath)
+            print(f"[File Open] Opened: {filepath}")
+            return True
+        except Exception as e:
+            print(f"[File Open] Error: {e}")
+            self.speak_feedback(f"Failed to open {os.path.basename(filepath)}.")
+            return False
+
+    def create_file(self, filename, content="", directory=None):
+        """Creates a new file with optional content. Default location is Desktop."""
+        if directory and os.path.isdir(directory):
+            filepath = os.path.join(directory, filename)
+        else:
+            desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+            filepath = os.path.join(desktop, filename)
+
+        # Ensure parent directory exists
+        parent = os.path.dirname(filepath)
+        if not os.path.exists(parent):
+            os.makedirs(parent, exist_ok=True)
+
+        # Safety: don't overwrite existing files, create with a suffix instead
+        if os.path.exists(filepath):
+            base, ext = os.path.splitext(filepath)
+            counter = 1
+            while os.path.exists(f"{base}_{counter}{ext}"):
+                counter += 1
+            filepath = f"{base}_{counter}{ext}"
+            print(f"[File Create] File already exists, creating as: {filepath}")
+
+        try:
+            with open(filepath, 'w', encoding='utf-8') as f:
+                f.write(content)
+            print(f"[File Create] Created: {filepath}")
+            return filepath
+        except Exception as e:
+            print(f"[File Create] Error: {e}")
+            self.speak_feedback(f"Failed to create file {filename}.")
+            return None
+
+    def read_file(self, filepath, max_chars=500):
+        """Reads and returns the text content of a file (capped for TTS readout)."""
+        filepath = filepath.strip().strip('"').strip("'")
+        if not os.path.exists(filepath):
+            return None
+        try:
+            with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+                content = f.read(max_chars)
+            if len(content) >= max_chars:
+                content += "... (file truncated for readout)"
+            return content
+        except Exception as e:
+            print(f"[File Read] Error reading {filepath}: {e}")
+            return None
+
+    def update_file(self, filepath, new_content, mode="append"):
+        """Updates a file by appending or replacing content.
+        mode: 'append' adds to end, 'replace' overwrites all content."""
+        filepath = filepath.strip().strip('"').strip("'")
+        if not os.path.exists(filepath):
+            self.speak_feedback(f"Cannot update. File not found: {os.path.basename(filepath)}")
+            return False
+        try:
+            if mode == "append":
+                with open(filepath, 'a', encoding='utf-8') as f:
+                    f.write(new_content)
+                print(f"[File Update] Appended to: {filepath}")
+            elif mode == "replace":
+                with open(filepath, 'w', encoding='utf-8') as f:
+                    f.write(new_content)
+                print(f"[File Update] Replaced content in: {filepath}")
+            return True
+        except Exception as e:
+            print(f"[File Update] Error: {e}")
+            self.speak_feedback(f"Failed to update {os.path.basename(filepath)}.")
+            return False
+
     def whatsapp_send_msg(self, contact, message):
         """Launches WhatsApp and automates sending a message."""
         try:

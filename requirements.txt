@@ -10,6 +10,7 @@ PyAutoGUI==0.9.54
 pycparser==3.0
 PyGetWindow==0.0.9
 PyMsgBox==2.0.1
+pycaw==20251023
 pyperclip==1.11.0
 pypiwin32==223
 PyRect==0.2.0
@@ -26,3 +27,6 @@ typing_extensions==4.15.0
 urllib3==2.7.0
 vosk==0.3.45
 websockets==16.0
+screen-brightness-control==0.27.2
+psutil==7.2.2
+wmi==1.5.1
